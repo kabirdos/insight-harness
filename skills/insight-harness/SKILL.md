@@ -1,5 +1,5 @@
 ---
-version: 2.11.0
+version: 2.12.0
 name: insight-harness
 description: Generate a comprehensive profile of your Claude Code or Codex harness — skills, tools, workflow patterns, token/session stats, safety posture, and plugin inventory. Claude Code runs against ~/.claude; Codex runs against ~/.codex. Upload to insightharness.com to share. Also has a LEARN mode — given a published profile URL it fetches that person's setup and tells you what to copy. Triggers on "insight harness", "harness profile", "my setup", "what skills do I use", "show my harness", "codex harness", "harness report", "learn from this harness", "what can I learn from <insightharness.com/insights URL>", or a pasted insightharness.com/insights profile link.
 user-invocable: true
