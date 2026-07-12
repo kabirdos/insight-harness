@@ -1,5 +1,5 @@
 ---
-version: 2.12.0
+version: 2.13.0
 name: insight-harness
 description: Generate a comprehensive profile of your Claude Code or Codex harness — skills, tools, workflow patterns, token/session stats, safety posture, and plugin inventory. Claude Code runs against ~/.claude; Codex runs against ~/.codex. Upload to insightharness.com to share. Also has a LEARN mode — given a published profile URL it fetches that person's setup and tells you what to copy. Triggers on "insight harness", "harness profile", "my setup", "what skills do I use", "show my harness", "codex harness", "harness report", "learn from this harness", "what can I learn from <insightharness.com/insights URL>", or a pasted insightharness.com/insights profile link.
 user-invocable: true
@@ -69,6 +69,46 @@ Everything from /insights, plus:
 - **Workflow phases** — classifies tool usage into phases (exploration, implementation, testing, shipping, orchestration) and shows the distribution across sessions
 - **Phase transitions** — tracks how you move between workflow phases (e.g., exploration -> implementation), with statistics on disciplined patterns like "test before ship"
 - **Tool transitions** — tracks sequential tool usage patterns within turns (e.g., Read -> Edit), showing your most common tool flows
+
+## Self-declared "My Stack" (optional)
+
+The harness can measure what happens inside Claude Code, but it structurally
+**cannot** see the tools around it — your voice/dictation app, editor, terminal,
+mic, or remote infrastructure. Dictated text arrives as plain text the script
+never reads as speech; your editor and terminal live entirely outside `~/.claude`.
+
+To put those on your profile, write an optional file at
+`~/.claude/insight-harness/stack.json`. Every field is optional and must be a
+plain string:
+
+| Field      | Meaning                                |
+| ---------- | -------------------------------------- |
+| `voice`    | Voice / dictation tool                 |
+| `editor`   | Editor and any notable config          |
+| `terminal` | Terminal emulator                      |
+| `mic`      | Microphone                             |
+| `remote`   | Remote / headless orchestration setup  |
+| `identity` | One-line "how I work" self-description |
+
+Example:
+
+```json
+{
+  "voice": "Monologue",
+  "editor": "Zed (autosave @ 500ms)",
+  "terminal": "Ghostty",
+  "mic": "Shure MV7",
+  "remote": "Mac Mini + tmux, driven from Telegram",
+  "identity": "No IDE, just plan.md and voice"
+}
+```
+
+These values are shown on your profile as **self-reported, never verified** — a
+clearly-separated section that never mixes into the measured data. They are
+still PII-scrubbed (git identity, usernames, GitHub owners) and each value is
+capped at 120 characters. Unknown keys, non-string values, malformed JSON, or an
+oversized file are ignored with a warning — a broken `stack.json` never fails the
+report. If the file is absent, the section simply doesn't appear.
 
 ## How to Run
 
