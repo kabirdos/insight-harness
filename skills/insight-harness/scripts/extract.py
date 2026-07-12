@@ -30,7 +30,7 @@ from datetime import datetime, timedelta, timezone
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from pii_scrub import SanitizeError, detect_pii, scrub
+from pii_scrub import SanitizeError, detect_pii, scrub, _local_username
 
 CLAUDE_DIR = Path.home() / ".claude"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
@@ -71,7 +71,7 @@ HOOKS_DIR = CLAUDE_DIR / "hooks"
 AGENTS_DIR = CLAUDE_DIR / "agents"
 
 DAYS = 30
-VERSION = "2.11.0"  # Keep in sync with SKILL.md frontmatter and plugin.json
+VERSION = "2.12.0"  # Keep in sync with SKILL.md frontmatter and plugin.json
 ENV_ASSIGN = re.compile(r'^([A-Z_][A-Z0-9_]*)=')
 
 
@@ -983,6 +983,136 @@ def dominant_entrypoint(counts):
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
 
 
+# ── Token attribution helpers ──────────────────────────────────────────────
+# Per-repo / per-skill / per-subagent / per-tool token breakdowns are
+# accumulated during the single JSONL scan below. Each bucket is the same
+# 4-way {input, output, cache_read, cache_create} shape as perModelTokens so
+# the website's cost math stays uniform across all breakdowns.
+#
+# Scope note: these breakdowns cover the 30-day JSONL window (the scan below),
+# whereas perModelTokens is lifetime data from stats-cache.json — they are NOT
+# expected to sum to the same total. The reconciliation invariant for these
+# buckets is against the JSONL window: sum(perRepoTokens) + unattributed ==
+# total scanned usage.
+
+_TOKEN_FIELDS = ("input", "output", "cache_read", "cache_create")
+
+
+def _zero_tokens():
+    return {"input": 0, "output": 0, "cache_read": 0, "cache_create": 0}
+
+
+def _usage_to_tokens(usage_data):
+    """Map a raw JSONL ``message.usage`` block to the 4-way breakdown shape."""
+    return {
+        "input": usage_data.get("input_tokens", 0),
+        "output": usage_data.get("output_tokens", 0),
+        "cache_read": usage_data.get("cache_read_input_tokens", 0),
+        "cache_create": usage_data.get("cache_creation_input_tokens", 0),
+    }
+
+
+def _add_tokens(acc, tok):
+    """Add a 4-way breakdown into an accumulator, exactly (integer-preserving)."""
+    for k in _TOKEN_FIELDS:
+        acc[k] += tok[k]
+
+
+def _add_tokens_scaled(acc, tok, frac):
+    """Add a proportional share of a 4-way breakdown (float accumulation)."""
+    for k in _TOKEN_FIELDS:
+        acc[k] += tok[k] * frac
+
+
+def _sum_tokens(tok):
+    return sum(tok[k] for k in _TOKEN_FIELDS)
+
+
+def _round_tokens_map(m):
+    """Round float accumulators to ints and drop all-zero buckets."""
+    out = {}
+    for key, tok in m.items():
+        rounded = {k: int(round(tok[k])) for k in _TOKEN_FIELDS}
+        if any(rounded[k] for k in _TOKEN_FIELDS):
+            out[key] = rounded
+    return out
+
+
+def _label_repo_tokens(per_repo_raw, scrub_rules):
+    """Collapse raw cwd paths into privacy-safe basename labels.
+
+    - The home dir itself, any path whose basename is the OS username, anything
+      under /tmp, /var, /private, and bare "/" collapse into an "(other)" bucket
+      (the home-dir basename is the OS username, so it must never be emitted as
+      a label). The username check is a belt-and-suspenders backstop in case
+      Path.home() and the actual working paths disagree (e.g. sudo, containers).
+    - Otherwise the label is ``os.path.basename(cwd)``; when two distinct paths
+      share a basename a 4-char hash of the full path is appended so they stay
+      distinguishable without leaking the intermediate directories.
+    - Every label is passed through the standard PII scrub as a backstop, so a
+      repo named after the user's git identity is redacted like everywhere else.
+
+    Returns ``(labeled_map, labeling_mode)`` where mode is "basename-hash" if
+    any collision suffix was applied, else "basename". Raw paths never leave
+    this function.
+    """
+    home = str(Path.home()).rstrip("/")
+    username = _local_username()
+    OTHER = "(other)"
+
+    def _scrub_label(label):
+        if not label:
+            return label
+        try:
+            return scrub(label, rules=scrub_rules, context="repo-label")
+        except SanitizeError:
+            # A structural scrub failure must never break extraction AND must
+            # never emit an un-scrubbed label. A basename can't realistically
+            # trip the newline/fence invariants, so this is a dead-safe fallback
+            # that fails closed to a redaction placeholder rather than the raw
+            # value.
+            return "(redacted)"
+
+    basenames = {}  # real-repo path -> basename
+    other_acc = _zero_tokens()
+    for path, tok in per_repo_raw.items():
+        norm = (path or "").rstrip("/")
+        base = os.path.basename(norm)
+        if (
+            not norm
+            or norm == home
+            or (username and base == username)
+            or path == "/"
+            or path.startswith("/tmp")
+            or path.startswith("/var")
+            or path.startswith("/private")
+        ):
+            _add_tokens(other_acc, tok)
+            continue
+        basenames[path] = base or OTHER
+
+    grouped = defaultdict(list)
+    for path, base in basenames.items():
+        grouped[base].append(path)
+
+    labeled = {}
+    used_hash = False
+    for path, base in basenames.items():
+        if len(grouped[base]) > 1:
+            suffix = hashlib.sha1(path.encode("utf-8")).hexdigest()[:4]
+            label = f"{base}-{suffix}"
+            used_hash = True
+        else:
+            label = base
+        label = _scrub_label(label)
+        _add_tokens(labeled.setdefault(label, _zero_tokens()), per_repo_raw[path])
+
+    if _sum_tokens(other_acc) > 0:
+        _add_tokens(labeled.setdefault(OTHER, _zero_tokens()), other_acc)
+
+    return labeled, ("basename-hash" if used_hash else "basename")
+
+
 def extract_jsonl_metadata(cutoff):
     skill_invocations = Counter()
     session_skill_sequences = []  # list of per-session skill sequences
@@ -1051,6 +1181,25 @@ def extract_jsonl_metadata(cutoff):
 
     cmd_pattern = re.compile(r"<command-name>(.*?)</command-name>")
 
+    # ── Token attribution accumulators (single-pass, see helpers above) ──
+    # per_repo_raw is keyed by RAW cwd path and labelized after the scan so raw
+    # paths never leave this function. per_tool/per_skill use a proportional
+    # split across the tool_use blocks in a multi-tool turn. Subagent spend is
+    # tracked two ways: descendant (full usage of sidechain messages, keyed via
+    # dispatch order) when sidechain markers are present, else parent-only (the
+    # dispatching turn's proportional share). unattributed absorbs usage from
+    # assistant messages that carry no cwd.
+    per_repo_raw = {}
+    per_skill_tokens = {}
+    per_tool_tokens = {}
+    per_subagent_parent = {}      # parent-only fallback: dispatch-turn share
+    per_subagent_descendant = {}  # descendant: full sidechain-message usage
+    unattributed_tokens = _zero_tokens()
+    sidechain_attributed = False
+    # subagent_dispatch_queue / uuid_to_subagent are reset per session file
+    # (see the per-session reset below) because subagent linking is only valid
+    # within a single session.
+
     for project_dir in PROJECTS_DIR.iterdir():
         if not project_dir.is_dir():
             continue
@@ -1070,6 +1219,12 @@ def extract_jsonl_metadata(cutoff):
             session_entrypoint_counts = Counter()  # entrypoint tally for THIS file
             session_first_ts = ""  # earliest JSONL timestamp seen this session
             session_last_ts = ""  # latest JSONL timestamp seen this session
+            # Subagent linking is session-scoped: a subagent's sidechain traffic
+            # lives in the same file as its dispatch, and message UUIDs are only
+            # unique within a session. Resetting per file prevents a stale
+            # dispatch in one session from claiming a sidechain root in another.
+            subagent_dispatch_queue = []  # FIFO of subagent_type awaiting a root
+            uuid_to_subagent = {}         # sidechain msg uuid -> owning subagent
 
             try:
                 with open(jsonl_file, "r", errors="replace") as f:
@@ -1087,6 +1242,21 @@ def extract_jsonl_metadata(cutoff):
                             session_branches.add(gb)
                             prefix = gb.split("/")[0] if "/" in gb else gb
                             branch_prefixes[prefix] += 1
+
+                        # Subagent lineage (runs for EVERY sidechain message,
+                        # regardless of type). Recording ownership on user /
+                        # tool-result envelopes too means a descendant assistant
+                        # message whose parentUuid points at an intervening
+                        # tool-result still resolves its owning subagent. The
+                        # root (parent not yet owned) claims the next dispatched
+                        # subagent in FIFO order. State is session-scoped.
+                        if d.get("isSidechain"):
+                            _sc_uuid = d.get("uuid")
+                            _sc_owner = uuid_to_subagent.get(d.get("parentUuid"))
+                            if _sc_owner is None and subagent_dispatch_queue:
+                                _sc_owner = subagent_dispatch_queue.pop(0)
+                            if _sc_owner is not None and _sc_uuid:
+                                uuid_to_subagent[_sc_uuid] = _sc_owner
 
                         if entry_type == "assistant":
                             assistant_messages += 1
@@ -1108,17 +1278,85 @@ def extract_jsonl_metadata(cutoff):
                                     usage_data.get("output_tokens", 0)
                                 )
                                 models[model] += model_token_sum
-                            for item in msg.get("content", []):
+
+                            # ── Token attribution (see helpers above the scan) ──
+                            msg_tokens = _usage_to_tokens(usage_data)
+                            # Per-repo: full message usage keyed by cwd. Every
+                            # attributable message lands in exactly one repo
+                            # bucket (or "(other)" after labeling); messages with
+                            # no cwd land in unattributed, keeping the invariant
+                            # sum(perRepoTokens) + unattributed == total exact.
+                            msg_cwd = d.get("cwd")
+                            if msg_cwd:
+                                _add_tokens(
+                                    per_repo_raw.setdefault(msg_cwd, _zero_tokens()),
+                                    msg_tokens,
+                                )
+                            else:
+                                _add_tokens(unattributed_tokens, msg_tokens)
+
+                            # Descendant subagent accounting: a sidechain
+                            # assistant message's usage is the subagent's own
+                            # spend. Ownership was resolved for every sidechain
+                            # message (any type) by the lineage step above.
+                            if d.get("isSidechain"):
+                                _owner = uuid_to_subagent.get(d.get("uuid"))
+                                if _owner is not None:
+                                    _add_tokens(
+                                        per_subagent_descendant.setdefault(
+                                            _owner, _zero_tokens()
+                                        ),
+                                        msg_tokens,
+                                    )
+                                    sidechain_attributed = True
+
+                            # Per-tool / per-skill / parent-only subagent share.
+                            # Proportional split: each tool_use block in the turn
+                            # gets an equal slice of the message usage.
+                            _content = msg.get("content", [])
+                            _n_tool_uses = sum(
+                                1
+                                for _it in _content
+                                if isinstance(_it, dict) and _it.get("type") == "tool_use"
+                            )
+                            _tool_frac = (1.0 / _n_tool_uses) if _n_tool_uses else 0.0
+                            for item in _content:
                                 if item.get("type") == "tool_use":
                                     session_had_data = True
                                     tool_name = item.get("name", "")
                                     tool_usage[tool_name] += 1
                                     total_tool_calls += 1
 
+                                    # ── Token attribution: per-tool + per-subagent ──
+                                    if _tool_frac:
+                                        _add_tokens_scaled(
+                                            per_tool_tokens.setdefault(tool_name, _zero_tokens()),
+                                            msg_tokens, _tool_frac,
+                                        )
+                                    if tool_name in ("Agent", "Task"):
+                                        _sub = item.get("input", {}).get(
+                                            "subagent_type", "general-purpose"
+                                        )
+                                        if _tool_frac:
+                                            _add_tokens_scaled(
+                                                per_subagent_parent.setdefault(
+                                                    _sub, _zero_tokens()
+                                                ),
+                                                msg_tokens, _tool_frac,
+                                            )
+                                        # Record dispatch order so descendant
+                                        # sidechain roots can be linked back.
+                                        subagent_dispatch_queue.append(_sub)
+
                                     if tool_name == "Skill":
                                         sn = item.get("input", {}).get("skill", "unknown")
                                         skill_invocations[sn] += 1
                                         session_skills_seen.append(sn)
+                                        if _tool_frac:
+                                            _add_tokens_scaled(
+                                                per_skill_tokens.setdefault(sn, _zero_tokens()),
+                                                msg_tokens, _tool_frac,
+                                            )
                                     elif tool_name == "Agent":
                                         agent_count += 1
                                         inp = item.get("input", {})
@@ -1315,6 +1553,39 @@ def extract_jsonl_metadata(cutoff):
     max_turn_ms = max(turn_durations) if turn_durations else 0
     error_rate = round(tool_errors / total_tool_calls * 100, 1) if total_tool_calls > 0 else 0
 
+    # ── Finalize token attribution ──────────────────────────────────────────
+    # Labelize raw cwd paths (basename + collision hash, home/tmp -> "(other)")
+    # so no full path is ever emitted. Repo labels are the only breakdown keys
+    # derived from paths; skill/tool/subagent keys are already safe names.
+    _scrub_rules = detect_pii()
+    per_repo_labeled, cwd_labeling_mode = _label_repo_tokens(per_repo_raw, _scrub_rules)
+    # Subagent spend: prefer full-descendant accounting when sidechain traffic
+    # was linkable, else fall back to the dispatch-turn (parent-only) share.
+    # When some subagents linked and others didn't (mixed sessions), keep the
+    # parent-only estimate for the unlinked ones so descendant mode doesn't
+    # silently drop them; the mode flag reports the best method available.
+    if sidechain_attributed and per_subagent_descendant:
+        per_subagent_final = dict(per_subagent_descendant)
+        for _name, _tok in per_subagent_parent.items():
+            if _name not in per_subagent_final:
+                per_subagent_final[_name] = _tok
+        subagent_mode = "descendant"
+    else:
+        per_subagent_final = per_subagent_parent
+        subagent_mode = "parent-only"
+
+    per_repo_tokens = _round_tokens_map(per_repo_labeled)
+    per_skill_tokens_out = _round_tokens_map(per_skill_tokens)
+    per_tool_tokens_out = _round_tokens_map(per_tool_tokens)
+    per_subagent_tokens_out = _round_tokens_map(per_subagent_final)
+    unattributed_out = {k: int(round(unattributed_tokens[k])) for k in _TOKEN_FIELDS}
+    token_attribution = {
+        "rule": "proportional",
+        "subagentMode": subagent_mode,
+        "cwdLabeling": cwd_labeling_mode,
+        "unattributed": unattributed_out,
+    }
+
     return {
         "skill_invocations": dict(skill_invocations.most_common(50)),
         "workflow_patterns": compute_workflow_patterns(session_skill_sequences),
@@ -1334,6 +1605,14 @@ def extract_jsonl_metadata(cutoff):
         "total_cache_read_tokens": total_cache_read_tokens_jsonl,
         "total_cache_create_tokens": total_cache_create_tokens_jsonl,
         "total_throughput_tokens": (total_input_tokens_jsonl + total_output_tokens_jsonl + total_cache_read_tokens_jsonl + total_cache_create_tokens_jsonl),
+        # Per-bucket token attribution over the JSONL window (additive; see the
+        # token-attribution helpers above). All four maps share perModelTokens'
+        # 4-way shape. token_attribution documents the rules and the residual.
+        "per_repo_tokens": per_repo_tokens,
+        "per_skill_tokens": per_skill_tokens_out,
+        "per_subagent_tokens": per_subagent_tokens_out,
+        "per_tool_tokens": per_tool_tokens_out,
+        "token_attribution": token_attribution,
         "sessions_scanned": total_sessions_scanned,
         "sessions_with_data": session_count,
         # Wall-clock duration fallback (JSONL timestamps; see _ts_span_minutes).
@@ -3074,6 +3353,14 @@ def generate_html(data):
         "skillVersion": VERSION,
         "enhancedStats": _enhanced_stats,
         "perModelTokens": stats_cache.get("model_tokens", {}),
+        # Additive per-bucket attribution (30-day JSONL window). Keys are
+        # omitted-safe: the website treats absent/empty as "no attribution
+        # data" for pre-v2.12 reports. See docs/plans token-attribution plan.
+        "perRepoTokens": jsonl.get("per_repo_tokens", {}),
+        "perSkillTokens": jsonl.get("per_skill_tokens", {}),
+        "perSubagentTokens": jsonl.get("per_subagent_tokens", {}),
+        "perToolTokens": jsonl.get("per_tool_tokens", {}),
+        "tokenAttribution": jsonl.get("token_attribution", None),
         "dailyActivity": stats_cache.get("daily_activity", []),
         "temporal": stats_cache.get("temporal", {}),
         "concurrency": jsonl.get(
@@ -4091,6 +4378,14 @@ def main(argv=None):
         jsonl_metadata["skill_invocations"] = {
             n: c
             for n, c in jsonl_metadata["skill_invocations"].items()
+            if n not in private_names
+        }
+    # Same privacy rule for per-skill token spend: a private skill must not
+    # leak its token cost either. Keyed by the same skill name as above.
+    if private_names and "per_skill_tokens" in jsonl_metadata:
+        jsonl_metadata["per_skill_tokens"] = {
+            n: t
+            for n, t in jsonl_metadata["per_skill_tokens"].items()
             if n not in private_names
         }
 
