@@ -71,8 +71,19 @@ HOOKS_DIR = CLAUDE_DIR / "hooks"
 AGENTS_DIR = CLAUDE_DIR / "agents"
 
 DAYS = 30
-VERSION = "2.12.0"  # Keep in sync with SKILL.md frontmatter and plugin.json
+VERSION = "2.13.0"  # Keep in sync with SKILL.md frontmatter and plugin.json
 ENV_ASSIGN = re.compile(r'^([A-Z_][A-Z0-9_]*)=')
+
+# Self-declared "My Stack" — an OPTIONAL file the user writes once to declare
+# the parts of their setup the harness structurally cannot see (voice tool,
+# editor, terminal, mic, remote infra, one-line identity). Shipped in its own
+# clearly-separated payload field (`selfDeclared`) so it NEVER blends into
+# verified data — the verified-vs-declared boundary is load-bearing for
+# credibility. See read_self_declared_stack().
+SELF_DECLARED_STACK_PATH = CLAUDE_DIR / "insight-harness" / "stack.json"
+SELF_DECLARED_FIELDS = ("voice", "editor", "terminal", "mic", "remote", "identity")
+SELF_DECLARED_MAX_VALUE_LEN = 120        # per-field cap; longer values truncate with an ellipsis
+SELF_DECLARED_MAX_FILE_BYTES = 16 * 1024  # refuse to parse anything larger than 16KB
 
 
 def safe_json_load(path):
@@ -3367,6 +3378,12 @@ def generate_html(data):
             "concurrency",
             {"maxConcurrent": 0, "medianConcurrent": 0, "sessionsCounted": 0},
         ),
+        # Self-declared "My Stack" (B6) — the ONLY author-declared island in an
+        # otherwise all-verified payload. Kept structurally separate ({fields,
+        # declaredAt}) and null when absent so the website can render it behind
+        # a "self-reported, not verified" label without ever confusing it for
+        # measured data. See read_self_declared_stack().
+        "selfDeclared": data.get("self_declared"),
     }
 
     # Global showcase budget — enforced ONCE here at assembly time, not in
@@ -4283,6 +4300,139 @@ def self_update():
     sys.exit(1)
 
 
+def _truncate_with_ellipsis(value, max_len):
+    """Cap ``value`` at ``max_len`` characters, appending a single ellipsis.
+
+    The ellipsis counts toward the cap so the returned string is never longer
+    than ``max_len``. Applied AFTER scrubbing so a PII placeholder (which can be
+    longer than the text it replaced) can't push the emitted value over budget.
+    """
+    if len(value) <= max_len:
+        return value
+    return value[: max_len - 1] + "…"
+
+
+def read_self_declared_stack(path=None):
+    """Read the OPTIONAL self-declared "My Stack" file, or return None.
+
+    The harness structurally cannot observe a user's voice tool, editor,
+    terminal, mic, or remote infra. This file lets the user declare those once;
+    the values ship in the clearly-separated ``selfDeclared`` payload island so
+    they never blend into verified data.
+
+    Schema (``~/.claude/insight-harness/stack.json``) — every field OPTIONAL and
+    a plain string: ``voice``, ``editor``, ``terminal``, ``mic``, ``remote``,
+    ``identity`` (one-line self-description). Unknown keys are ignored (with a
+    stderr warning); non-string values are ignored; each value is
+    whitespace-collapsed to one line, PII-scrubbed, then length-capped.
+
+    Robustness contract — this file is convenience, not a data source, so it
+    MUST NEVER fail the report. A missing / oversized / malformed / non-object
+    file, a read error, or a file that yields no valid fields all return None
+    after a best-effort stderr warning. Returns
+    ``{"fields": {...}, "declaredAt": <mtime ISO8601>}`` on success.
+    """
+    stack_path = Path(path) if path is not None else SELF_DECLARED_STACK_PATH
+
+    # Open ONCE and bound the read from the same descriptor: the size cap must
+    # hold even if the file is swapped or grown between a check and the read,
+    # and declaredAt must describe the exact bytes we parsed. fstat() on the
+    # open handle (not a second path stat) gives us both. We read one byte past
+    # the cap so an over-cap file is distinguishable from an exactly-at-cap one
+    # without trusting the reported size.
+    try:
+        with open(stack_path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            raw_bytes = fh.read(SELF_DECLARED_MAX_FILE_BYTES + 1)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None  # Absent (or not a regular file) — stay silent.
+    except OSError as e:
+        print(f"  stack.json: could not read ({e}); ignoring.", file=sys.stderr)
+        return None
+
+    if len(raw_bytes) > SELF_DECLARED_MAX_FILE_BYTES:
+        print(
+            f"  stack.json: exceeds the {SELF_DECLARED_MAX_FILE_BYTES}-byte cap; "
+            "ignoring.",
+            file=sys.stderr,
+        )
+        return None
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as e:
+        print(f"  stack.json: not valid UTF-8 ({e}); ignoring.", file=sys.stderr)
+        return None
+
+    try:
+        parsed = json.loads(raw_text)
+    except (json.JSONDecodeError, ValueError) as e:
+        print(f"  stack.json: malformed JSON ({e}); ignoring.", file=sys.stderr)
+        return None
+
+    if not isinstance(parsed, dict):
+        print(
+            "  stack.json: expected a JSON object of stack fields; ignoring.",
+            file=sys.stderr,
+        )
+        return None
+
+    unknown = [k for k in parsed if k not in SELF_DECLARED_FIELDS]
+    if unknown:
+        print(
+            f"  stack.json: ignoring unknown keys: {sorted(unknown)}",
+            file=sys.stderr,
+        )
+
+    # Pass 1 — validate + normalize each known field to a single line. We keep
+    # insertion order (SELF_DECLARED_FIELDS) rather than the file's order so the
+    # emitted payload is deterministic regardless of how the user wrote the file.
+    normalized = {}
+    for field in SELF_DECLARED_FIELDS:
+        if field not in parsed:
+            continue
+        value = parsed[field]
+        if not isinstance(value, str):
+            print(
+                f"  stack.json: ignoring non-string value for '{field}'.",
+                file=sys.stderr,
+            )
+            continue
+        # Collapse any run of whitespace (incl. newlines) to one space: these
+        # are one-line fields, and a single line also keeps the scrub()
+        # newline-count invariant trivially satisfied.
+        one_line = re.sub(r"\s+", " ", value).strip()
+        if one_line:
+            normalized[field] = one_line
+
+    if not normalized:
+        return None
+
+    # Build owner-aware scrub rules from the declared values themselves so a
+    # github.com/<owner>/ URL the user pastes is redacted even when <owner>
+    # isn't the local OS username (same approach the skill showcase uses).
+    scrub_rules = detect_pii(content_for_owner_scan="\n".join(normalized.values()))
+
+    # Pass 2 — scrub (fail-closed, mirroring _label_repo_tokens) then cap.
+    fields = {}
+    for field, one_line in normalized.items():
+        try:
+            scrubbed = scrub(one_line, rules=scrub_rules, context=f"stack.json:{field}")
+        except SanitizeError:
+            # A structural scrub failure must never break extraction AND must
+            # never emit an un-scrubbed value. Fail closed to a placeholder.
+            scrubbed = "(redacted)"
+        capped = _truncate_with_ellipsis(scrubbed, SELF_DECLARED_MAX_VALUE_LEN)
+        if capped:
+            fields[field] = capped
+
+    if not fields:
+        return None
+
+    declared_at = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
+    return {"fields": fields, "declaredAt": declared_at}
+
+
 # ── Main ───────────────────────────────────────────────────────────────────
 
 def main(argv=None):
@@ -4436,6 +4586,9 @@ def main(argv=None):
     print("Analyzing permission accumulation...", file=sys.stderr)
     perm_accumulation = extract_permission_accumulation()
 
+    print("Reading self-declared stack...", file=sys.stderr)
+    self_declared = read_self_declared_stack()
+
     data = {
         "settings": settings,
         "installed_plugins": plugins,
@@ -4460,6 +4613,7 @@ def main(argv=None):
         "ide": ide,
         "blocklist": blocklist,
         "perm_accumulation": perm_accumulation,
+        "self_declared": self_declared,
     }
 
     # Build integrity manifest — key stats that the server can verify.
