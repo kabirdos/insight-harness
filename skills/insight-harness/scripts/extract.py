@@ -2818,6 +2818,9 @@ def _build_stat_cells(
     *,
     sessions,
     tokens,
+    new_tokens=0,
+    cache_read_tokens=0,
+    cache_read_ratio=0,
     lifetime_tokens,
     duration_hours,
     avg_minutes,
@@ -2844,13 +2847,27 @@ def _build_stat_cells(
     A sourced ``0`` is honest data and still renders; only ``None`` is dropped.
     """
 
-    def cell(value, label):
+    def cell(value, label, sub=None):
+        sub_html = f'<div class="stat-sub">{sub}</div>' if sub else ""
         return (
             f'<div class="stat"><div class="stat-value">{value}</div>'
-            f'<div class="stat-label">{label}</div></div>'
+            f'<div class="stat-label">{label}</div>{sub_html}</div>'
         )
 
-    cells = [cell(sessions, "Sessions"), cell(fmt(tokens), "Tokens")]
+    # Headline the new-work tokens (input+output); cache-read volume/ratio go
+    # in a subtitle so the huge cached-read total reads as an efficiency signal
+    # rather than a misleading headline. Fall back to the 4-way throughput
+    # total when new_tokens is unavailable (keeps older behavior intact).
+    token_value = new_tokens if new_tokens else tokens
+    token_sub = (
+        f"{cache_read_ratio}:1 cached · {fmt(cache_read_tokens)} reads"
+        if cache_read_tokens and cache_read_ratio
+        else None
+    )
+    cells = [
+        cell(sessions, "Sessions"),
+        cell(fmt(token_value), "Tokens", token_sub),
+    ]
     if lifetime_tokens:
         cells.append(cell(fmt(lifetime_tokens), "Lifetime Tokens"))
     if duration_hours:
@@ -2921,6 +2938,19 @@ def generate_html(data):
     # See issue #6 for the discussion.
     total_tokens = compute_throughput_total_tokens(jsonl, meta)
     lifetime_tokens = stats_cache.get("lifetime_tokens", 0)
+    # New-work tokens = input + output over the same 30-day JSONL window as
+    # total_tokens. On heavy setups cache_read dominates the 4-way throughput
+    # total 100-1000x, so headlining total_tokens reads as a misleading
+    # "billions of tokens" when the actual new work is a few million. The app
+    # (insightful HeroStats.tsx) headlines newTokens and surfaces the cache-read
+    # volume/ratio as an efficiency signal instead. See issue #6.
+    new_tokens = jsonl.get("total_input_tokens", 0) + jsonl.get(
+        "total_output_tokens", 0
+    )
+    cache_read_tokens = jsonl.get("total_cache_read_tokens", 0)
+    cache_read_ratio = (
+        round(cache_read_tokens / new_tokens) if new_tokens > 0 else 0
+    )
     total_hours = meta.get("total_duration_hours", 0)
     avg_duration = meta.get("avg_duration_minutes", 0)
     # Fallback when ~/.claude/usage-data/session-meta/ is absent: that store is
@@ -3324,6 +3354,9 @@ def generate_html(data):
     harness_json = {
         "stats": {
             "totalTokens": total_tokens,
+            "newTokens": new_tokens,
+            "cacheReadTokens": cache_read_tokens,
+            "cacheReadRatio": cache_read_ratio,
             "lifetimeTokens": lifetime_tokens,
             "durationHours": total_hours,
             "avgSessionMinutes": round(avg_duration, 1),
@@ -3410,6 +3443,9 @@ def generate_html(data):
         _build_stat_cells(
             sessions=total_sessions,
             tokens=total_tokens,
+            new_tokens=new_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_read_ratio=cache_read_ratio,
             lifetime_tokens=lifetime_tokens,
             duration_hours=total_hours,
             avg_minutes=avg_duration,
@@ -3474,6 +3510,7 @@ body {{ font-family:var(--sans); color:var(--ink); background:var(--bg); line-he
 .stat {{ background:var(--bg-card); padding:1rem 0.8rem; text-align:center; }}
 .stat-value {{ font-family:var(--serif); font-size:1.5rem; color:var(--ink); line-height:1; }}
 .stat-label {{ font-size:0.65rem; font-weight:600; color:var(--ink-muted); letter-spacing:0.08em; text-transform:uppercase; margin-top:0.3rem; }}
+.stat-sub {{ font-size:0.6rem; color:var(--ink-muted); margin-top:0.25rem; opacity:0.85; }}
 section {{ margin-bottom:2.5rem; }}
 .section-header {{ display:flex; align-items:baseline; gap:0.6rem; margin-bottom:1rem; padding-bottom:0.6rem; border-bottom:1px solid var(--border-light); }}
 .section-header h2 {{ font-family:var(--serif); font-size:1.25rem; color:var(--ink); font-weight:400; }}
