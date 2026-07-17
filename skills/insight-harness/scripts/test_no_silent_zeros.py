@@ -86,6 +86,30 @@ def test_always_present_metrics_render_even_when_other_sources_empty():
     assert "PRs" in html
 
 
+def test_tokens_headline_new_work_with_cache_subtitle():
+    # When the 30-day new-work split is available, the Tokens cell headlines
+    # input+output and relegates the (huge) cache-read volume to a subtitle, so
+    # the headline isn't a misleading cache-dominated "billions" number (#6).
+    html = _cells(
+        tokens=4_237_000_000,  # 4-way throughput (cache-dominated)
+        new_tokens=37_600_000,  # input + output = the honest headline
+        cache_read_tokens=3_956_000_000,
+        cache_read_ratio=105,
+    )
+    assert ">37600000</div>" in html  # headline = new work
+    assert ">4237000000</div>" not in html  # NOT the throughput total
+    assert "105:1 cached" in html
+    assert "3956000000 reads" in html
+
+
+def test_tokens_fall_back_to_throughput_without_new_split():
+    # Older reports (no new-token split) keep the legacy behavior: the Tokens
+    # cell headlines the throughput total and shows no cache subtitle.
+    html = _cells(tokens=6_600_000)  # new_tokens / cache_* default to 0
+    assert ">6600000</div>" in html
+    assert "cached" not in html
+
+
 def test_real_duration_and_commits_do_render():
     html = _cells(
         lifetime_tokens=11_300_000,
