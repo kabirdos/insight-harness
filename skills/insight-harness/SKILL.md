@@ -124,11 +124,11 @@ Every command below resolves the real path inline, in the same Bash call (shell 
 
 ```bash
 IH=~/.claude/skills/insight-harness/scripts/extract.py
-[ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"
+[ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | awk -F/ '{for(i=NF;i>0;i--) if($i=="skills"){print $(i-1)"\t"$0;break}}' | sort -V | tail -1 | cut -f2-)"
 [ -f "$IH" ] || { echo "insight-harness extract.py not found — install/enable the skill" >&2; exit 1; }
 ```
 
-`sort -V | tail -1` selects the highest **version** (not the newest mtime), so a touched stale copy can't win. `learn.py` lives beside `extract.py` in the same `scripts/` directory — resolve it the same way (swap the filename). For Codex, substitute `~/.codex/skills/insight-harness/scripts/` and `~/.codex/plugins/cache/*/...`.
+The `awk` step extracts the **version directory** (the path component before `skills/`) as the sort key, so `sort -V | tail -1` picks the highest _version_ — independent of mtime (a touched stale copy can't win) and independent of the marketplace directory name (with copies from two marketplaces, the version still decides, not the alphabetically-later marketplace). `awk` is used rather than `sed` because BSD/macOS `sed` doesn't emit a tab for `\t`. `learn.py` lives beside `extract.py` in the same `scripts/` directory — resolve it the same way (swap the filename). For Codex, substitute `~/.codex/skills/insight-harness/scripts/` and `~/.codex/plugins/cache/*/...`.
 
 The examples below inline this three-line guard as `IH=…; [ -f "$IH" ] || IH=…; [ -f "$IH" ] || { …; }` before the `python3 "$IH" …` call — keep all of it in one Bash invocation.
 
@@ -137,7 +137,7 @@ The examples below inline this three-line guard as `IH=…; [ -f "$IH" ] || IH=�
 1. Start the extract as a background Bash task. **Redirect combined stdout+stderr to a known log file** so the output survives the background task lifecycle regardless of which Claude Code harness the user is on:
 
    ```bash
-   IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+   IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | awk -F/ '{for(i=NF;i>0;i--) if($i=="skills"){print $(i-1)"\t"$0;break}}' | sort -V | tail -1 | cut -f2-)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
    python3 "$IH" --include-skills > /tmp/insight-harness-extract.log 2>&1
    ```
 
@@ -174,7 +174,7 @@ This is the only supported invocation pattern for step 1. Do not call the extrac
 If you want a smaller report without per-skill READMEs and heroes (original 2.3.0 behavior), pass `--no-include-skills`. Same background-Bash invocation pattern as above, just with a different flag:
 
 ```bash
-IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | awk -F/ '{for(i=NF;i>0;i--) if($i=="skills"){print $(i-1)"\t"$0;break}}' | sort -V | tail -1 | cut -f2-)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
 python3 "$IH" --no-include-skills > /tmp/insight-harness-extract.log 2>&1
 ```
 
@@ -211,7 +211,7 @@ To get a token, the user visits https://insightharness.com/upload, signs in, and
 
 ```bash
 # Resolve the script once (see "Locating the script"); reuse $IH below.
-IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | awk -F/ '{for(i=NF;i>0;i--) if($i=="skills"){print $(i-1)"\t"$0;break}}' | sort -V | tail -1 | cut -f2-)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
 
 # One-shot — save the token AND publish this run. SAME background-Bash
 # pattern as the default invocation (extraction runs in --publish too,
@@ -325,10 +325,10 @@ A **group URL** lets you learn from **everyone in the group at once** — one fe
 
 ```bash
 # Claude Code:
-LN=~/.claude/skills/insight-harness/scripts/learn.py; [ -f "$LN" ] || LN="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | sort -V | tail -1)"; [ -f "$LN" ] || { echo "insight-harness learn.py not found" >&2; exit 1; }
+LN=~/.claude/skills/insight-harness/scripts/learn.py; [ -f "$LN" ] || LN="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | awk -F/ '{for(i=NF;i>0;i--) if($i=="skills"){print $(i-1)"\t"$0;break}}' | sort -V | tail -1 | cut -f2-)"; [ -f "$LN" ] || { echo "insight-harness learn.py not found" >&2; exit 1; }
 python3 "$LN" "<url-or-user/slug-or-group>"
 # Codex:
-LN=~/.codex/skills/insight-harness/scripts/learn.py; [ -f "$LN" ] || LN="$(ls -d ~/.codex/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | sort -V | tail -1)"; [ -f "$LN" ] || { echo "insight-harness learn.py not found" >&2; exit 1; }
+LN=~/.codex/skills/insight-harness/scripts/learn.py; [ -f "$LN" ] || LN="$(ls -d ~/.codex/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | awk -F/ '{for(i=NF;i>0;i--) if($i=="skills"){print $(i-1)"\t"$0;break}}' | sort -V | tail -1 | cut -f2-)"; [ -f "$LN" ] || { echo "insight-harness learn.py not found" >&2; exit 1; }
 python3 "$LN" "<url-or-user/slug-or-group>"
 ```
 
@@ -365,7 +365,7 @@ Exit codes: `0` ok; `1` fetch/parse error (read the stderr line — a group 404 
 The skill checks for updates automatically when you run it. To update manually:
 
 ```bash
-IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | awk -F/ '{for(i=NF;i>0;i--) if($i=="skills"){print $(i-1)"\t"$0;break}}' | sort -V | tail -1 | cut -f2-)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
 python3 "$IH" --update
 ```
 
