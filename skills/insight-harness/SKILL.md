@@ -120,20 +120,25 @@ The extract walks thousands of JSONL files plus the user's home tree and can tak
 
 This skill ships two ways: as a **plugin** (script under `~/.claude/plugins/cache/<marketplace>/insight-harness/<version>/skills/insight-harness/scripts/`) or copied directly into `~/.claude/skills/insight-harness/scripts/`. The plugin layout is now the common case, so **do not assume `~/.claude/skills/insight-harness/scripts/extract.py` exists** — that hardcoded path fails on plugin installs, which is the norm.
 
-Every command below therefore resolves the real path inline, in the same Bash call (shell state does not persist between Bash calls, so a separate `export` would be lost):
+Every command below resolves the real path inline, in the same Bash call (shell state does not persist between Bash calls, so a separate `export` would be lost). The resolver **prefers an explicit `~/.claude/skills` install, else the highest-version plugin copy, and refuses to run if nothing is found** — never let it fall through to `python3 ""`, which would target the current directory:
 
 ```bash
-"$(ls -t ~/.claude/skills/insight-harness/scripts/extract.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | head -1)"
+IH=~/.claude/skills/insight-harness/scripts/extract.py
+[ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"
+[ -f "$IH" ] || { echo "insight-harness extract.py not found — install/enable the skill" >&2; exit 1; }
 ```
 
-`ls -t` lists the most recently installed copy first, so the newest version wins when several are present. `learn.py` lives beside `extract.py` in the same `scripts/` directory — resolve it the same way. (For Codex, substitute `~/.codex/skills/insight-harness/scripts/` and its plugin cache.)
+`sort -V | tail -1` selects the highest **version** (not the newest mtime), so a touched stale copy can't win. `learn.py` lives beside `extract.py` in the same `scripts/` directory — resolve it the same way (swap the filename). For Codex, substitute `~/.codex/skills/insight-harness/scripts/` and `~/.codex/plugins/cache/*/...`.
+
+The examples below inline this three-line guard as `IH=…; [ -f "$IH" ] || IH=…; [ -f "$IH" ] || { …; }` before the `python3 "$IH" …` call — keep all of it in one Bash invocation.
 
 ### Required invocation
 
 1. Start the extract as a background Bash task. **Redirect combined stdout+stderr to a known log file** so the output survives the background task lifecycle regardless of which Claude Code harness the user is on:
 
    ```bash
-   python3 "$(ls -t ~/.claude/skills/insight-harness/scripts/extract.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | head -1)" --include-skills > /tmp/insight-harness-extract.log 2>&1
+   IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+   python3 "$IH" --include-skills > /tmp/insight-harness-extract.log 2>&1
    ```
 
    Pass `run_in_background: true` to the Bash tool. `--include-skills` is the default behavior and ships per-skill README + hero data; see "Skipping showcase content" below if you need to opt out.
@@ -169,7 +174,8 @@ This is the only supported invocation pattern for step 1. Do not call the extrac
 If you want a smaller report without per-skill READMEs and heroes (original 2.3.0 behavior), pass `--no-include-skills`. Same background-Bash invocation pattern as above, just with a different flag:
 
 ```bash
-python3 "$(ls -t ~/.claude/skills/insight-harness/scripts/extract.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | head -1)" --no-include-skills > /tmp/insight-harness-extract.log 2>&1
+IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+python3 "$IH" --no-include-skills > /tmp/insight-harness-extract.log 2>&1
 ```
 
 Still pass `run_in_background: true` and read `/tmp/insight-harness-extract.log` after the task-completion notification fires — do not run this as a foreground blocking Bash call.
@@ -204,18 +210,21 @@ The `--publish` flag uploads the generated report directly to `insightharness.co
 To get a token, the user visits https://insightharness.com/upload, signs in, and copies the displayed `ih_...` token. Then either:
 
 ```bash
+# Resolve the script once (see "Locating the script"); reuse $IH below.
+IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+
 # One-shot — save the token AND publish this run. SAME background-Bash
 # pattern as the default invocation (extraction runs in --publish too,
 # so it can hit the 10-minute foreground ceiling on heavy setups).
-python3 "$(ls -t ~/.claude/skills/insight-harness/scripts/extract.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | head -1)" --publish --token=ih_... > /tmp/insight-harness-extract.log 2>&1
+python3 "$IH" --publish --token=ih_... > /tmp/insight-harness-extract.log 2>&1
 
 # Token-only (no extraction, fast). Persists the token to
 # ~/.claude/insight-harness/config.json with mode 0600 and exits.
-python3 "$(ls -t ~/.claude/skills/insight-harness/scripts/extract.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | head -1)" --token=ih_...
+python3 "$IH" --token=ih_...
 
 # Subsequent runs read the saved token from config — no --token needed.
 # Still a background Bash task; still redirect stdout+stderr to the log.
-python3 "$(ls -t ~/.claude/skills/insight-harness/scripts/extract.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | head -1)" --publish > /tmp/insight-harness-extract.log 2>&1
+python3 "$IH" --publish > /tmp/insight-harness-extract.log 2>&1
 ```
 
 **Invocation pattern under `--publish`:** the first and third commands above must run as a **background Bash task** with `run_in_background: true`, exactly like the default invocation. They run the full extractor and can take several minutes on heavy setups. The second command (`--token` alone, no `--publish`) is fast and may run in the foreground.
@@ -316,9 +325,11 @@ A **group URL** lets you learn from **everyone in the group at once** — one fe
 
 ```bash
 # Claude Code:
-python3 "$(ls -t ~/.claude/skills/insight-harness/scripts/learn.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | head -1)" "<url-or-user/slug-or-group>"
+LN=~/.claude/skills/insight-harness/scripts/learn.py; [ -f "$LN" ] || LN="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | sort -V | tail -1)"; [ -f "$LN" ] || { echo "insight-harness learn.py not found" >&2; exit 1; }
+python3 "$LN" "<url-or-user/slug-or-group>"
 # Codex:
-python3 "$(ls -t ~/.codex/skills/insight-harness/scripts/learn.py ~/.codex/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | head -1)" "<url-or-user/slug-or-group>"
+LN=~/.codex/skills/insight-harness/scripts/learn.py; [ -f "$LN" ] || LN="$(ls -d ~/.codex/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/learn.py 2>/dev/null | sort -V | tail -1)"; [ -f "$LN" ] || { echo "insight-harness learn.py not found" >&2; exit 1; }
+python3 "$LN" "<url-or-user/slug-or-group>"
 ```
 
 `learn.py` negotiates the machine-readable agent payload (`Accept: application/vnd.insight-harness.agent.v1+json`) and prints a JSON envelope to stdout. It accepts:
@@ -354,7 +365,8 @@ Exit codes: `0` ok; `1` fetch/parse error (read the stderr line — a group 404 
 The skill checks for updates automatically when you run it. To update manually:
 
 ```bash
-python3 "$(ls -t ~/.claude/skills/insight-harness/scripts/extract.py ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | head -1)" --update
+IH=~/.claude/skills/insight-harness/scripts/extract.py; [ -f "$IH" ] || IH="$(ls -d ~/.claude/plugins/cache/*/insight-harness/*/skills/insight-harness/scripts/extract.py 2>/dev/null | sort -V | tail -1)"; [ -f "$IH" ] || { echo "insight-harness extract.py not found" >&2; exit 1; }
+python3 "$IH" --update
 ```
 
 Or re-run the install command:
