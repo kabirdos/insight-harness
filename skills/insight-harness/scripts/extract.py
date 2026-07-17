@@ -23,6 +23,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -1687,56 +1689,92 @@ def extract_permissions_profile():
         "__pycache__", ".next", ".turbo", ".vite", "dist", "build",
         ".gradle", ".m2", ".android", ".cocoapods", "Pods",
     }
-    # ~/Library is NOT pruned wholesale — macOS iCloud Drive lives under
-    # ~/Library/Mobile Documents and ~/Library/CloudStorage, and users keep
-    # real projects there. Prune only the heavy-but-never-a-project subpaths.
+    # Prune the heavy-but-never-a-project Library subpaths, plus the cloud
+    # File Provider mounts. os.walk descends into ~/Library/CloudStorage
+    # (Google Drive / OneDrive / Dropbox / Box) and ~/Library/Mobile Documents
+    # (iCloud Drive) as ordinary directories, but a single readdir there can
+    # block on the network and hang the whole extract indefinitely (observed:
+    # a Google Drive mount stalls "Reading permissions..." forever). Reliability
+    # beats scanning cloud-hosted project settings, so prune them. The same
+    # applies to top-level cloud-sync roots (Dropbox, Creative Cloud Files).
     home_path = Path.home()
-    LIBRARY_PRUNE_ABSPATHS = {
+    PRUNE_ABSPATHS = {
         str(home_path / "Library" / "Caches"),
         str(home_path / "Library" / "Application Support"),
         str(home_path / "Library" / "Containers"),
         str(home_path / "Library" / "Group Containers"),
         str(home_path / "Library" / "Logs"),
         str(home_path / "Library" / "Developer"),
+        str(home_path / "Library" / "CloudStorage"),
+        str(home_path / "Library" / "Mobile Documents"),
+        str(home_path / "Dropbox"),
+        str(home_path / "Creative Cloud Files"),
     }
     home = str(home_path)
-    for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
-        # Mutate dirnames in place to prune traversal
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in PRUNE_DIRS
-            and os.path.join(dirpath, d) not in LIBRARY_PRUNE_ABSPATHS
-        ]
-        if "settings.local.json" in filenames and dirpath.endswith(os.sep + ".claude"):
-            sf = Path(dirpath) / "settings.local.json"
-            if len(sf.parts) > 10:
-                continue
-            data = safe_json_load(sf)
-            if not data:
-                continue
-            project_count += 1
-            for perm in data.get("permissions", {}).get("allow", []):
-                if isinstance(perm, str):
-                    if perm.startswith("Skill("):
-                        approved_skills.add(perm[6:].rstrip(")"))
-                    elif perm.startswith("mcp__"):
-                        parts = perm.split("__")
-                        if len(parts) >= 2:
-                            approved_mcp.add(parts[1])
-                    elif perm.startswith("Bash("):
-                        p = perm[5:].rstrip(")")
-                        cmd = p.split()[0] if p else p
-                        # Scrub paths — only keep the command basename
-                        if cmd and '/' in cmd:
-                            cmd = os.path.basename(cmd.rstrip('*').rstrip('/')) or cmd
-                        # Skip if it looks like a username or home path fragment
-                        if cmd and not cmd.startswith('.') and cmd.lower() not in ('users',):
-                            bash_patterns.add(cmd)
+    project_count = [0]  # mutable cell shared with the walker thread
+
+    # Run the walk in a daemon thread with a hard join timeout. A single
+    # readdir/scandir on a stale, external, or online-only mount can block in C
+    # indefinitely (observed on this codebase: a directory under ~/Music, plus
+    # cloud File Provider mounts). The in-loop wall-clock check only fires
+    # *between* os.walk iterations, so it cannot interrupt a scandir that never
+    # returns — only abandoning the whole walk can. Daemon-thread + join(timeout)
+    # lets the report finish with whatever was collected before the stall; the
+    # orphaned thread dies when the process exits.
+    def _walk():
+        walk_deadline = time.monotonic() + 45
+        for dirpath, dirnames, filenames in os.walk(home, followlinks=False):
+            if time.monotonic() > walk_deadline:
+                break
+            # Mutate dirnames in place to prune traversal
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in PRUNE_DIRS
+                and os.path.join(dirpath, d) not in PRUNE_ABSPATHS
+            ]
+            if "settings.local.json" in filenames and dirpath.endswith(os.sep + ".claude"):
+                sf = Path(dirpath) / "settings.local.json"
+                if len(sf.parts) > 10:
+                    continue
+                data = safe_json_load(sf)
+                if not data:
+                    continue
+                project_count[0] += 1
+                for perm in data.get("permissions", {}).get("allow", []):
+                    if isinstance(perm, str):
+                        if perm.startswith("Skill("):
+                            approved_skills.add(perm[6:].rstrip(")"))
+                        elif perm.startswith("mcp__"):
+                            parts = perm.split("__")
+                            if len(parts) >= 2:
+                                approved_mcp.add(parts[1])
+                        elif perm.startswith("Bash("):
+                            p = perm[5:].rstrip(")")
+                            cmd = p.split()[0] if p else p
+                            # Scrub paths — only keep the command basename
+                            if cmd and '/' in cmd:
+                                cmd = os.path.basename(cmd.rstrip('*').rstrip('/')) or cmd
+                            # Skip if it looks like a username or home path fragment
+                            if cmd and not cmd.startswith('.') and cmd.lower() not in ('users',):
+                                bash_patterns.add(cmd)
+
+    walker = threading.Thread(target=_walk, daemon=True)
+    walker.start()
+    walker.join(timeout=60)
+    if walker.is_alive():
+        print(
+            "  Permissions scan exceeded 60s (slow or stale directory) — "
+            "using partial results.",
+            file=sys.stderr,
+        )
+
+    # If the walker is still alive it is almost certainly blocked in scandir
+    # (I/O), not mutating these sets, so sorted() reads a stable snapshot.
     return {
         "approved_skills": sorted(approved_skills),
         "approved_mcp_servers": sorted(approved_mcp),
         "bash_command_types": sorted(bash_patterns),
-        "projects_with_local_settings": project_count,
+        "projects_with_local_settings": project_count[0],
     }
 
 
